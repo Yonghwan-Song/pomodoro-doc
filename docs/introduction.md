@@ -7,7 +7,7 @@ import DiagramPopout from "../src/components/DiagramPopout"
 
 # Overview
 
-[라이브 웹 앱](https://pomodoro-git-main-yhs-projects-00a441cb.vercel.app) · [애플리케이션 소스 코드](https://github.com/Yonghwan-Song/pomodoro)
+[라이브 웹 앱](https://pomodoro-yhs.vercel.app) · [애플리케이션 소스 코드](https://github.com/Yonghwan-Song/pomodoro)
 
 <div className="pdf-download">
   <a href="/pdfs/pomodoro-portfolio.pdf" target="_blank" rel="noopener noreferrer">포트폴리오 PDF 열기 / 인쇄</a>

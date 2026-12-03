@@ -2,7 +2,7 @@
 
 Pomodoro 기법을 기반으로 집중·휴식 시간을 관리하고, 통계·피드백·협업 기능을 제공하는 웹 애플리케이션의 프로젝트 문서입니다.
 
-- [라이브 앱](https://pomodoro-git-main-yhs-projects-00a441cb.vercel.app)
+- [라이브 앱](https://pomodoro-yhs.vercel.app)
 - [애플리케이션 소스 코드](https://github.com/Yonghwan-Song/pomodoro)
 - [문서 사이트](https://pomodoro-doc.vercel.app)
 
