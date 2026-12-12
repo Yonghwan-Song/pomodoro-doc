@@ -1,0 +1,152 @@
+---
+id: ai-report
+slug: /ai-report
+sidebar_label: "주간 AI 리포트 아키텍처"
+sidebar_position: 1
+hide_table_of_contents: false
+---
+
+import DiagramPopout from "../../src/components/DiagramPopout";
+import Collapse from "../../src/components/Collapse";
+
+# 주간 AI 리포트 아키텍처
+
+주간 학습 세션과 밀리초 단위 타임라인(`timer_sessions`, `session_pauses`, `session_segments`)을 분석해 집중 패턴·중단 원인·다음 주 실행 전략을 제공하는 기능입니다.
+
+단순히 원본 로그를 LLM에 전달하는 API 래퍼 대신, **결정론적 백엔드 통계 엔진(정량)과 구조화 LLM 호출(정성)을 분리한 4단계 하이브리드 파이프라인**으로 설계했습니다. 이를 통해 LLM의 수치 환각을 원천 차단하고, LLM 일시 장애 시에도 정량 지표와 차트를 정상 제공하는 장애 내성(Graceful Degradation)을 확보했습니다.
+
+## 한눈에 보는 핵심 특징
+
+| 항목 | 설계 및 구현 내용 |
+| --- | --- |
+| **아키텍처** | 4단계 하이브리드 파이프라인 (`session-analysis` → `reason-categorization` → `report-formatting` → `report-generation`) |
+| **수치 신뢰성** | 집중 구간 분포·완료율·카테고리·태스크 효율은 백엔드 순수 함수로 결정론적 계산 (단위 테스트 **14 suites / 86 tests** 통과) |
+| **장애 내성** | 2단계 사유 분류 실패 시 원문 Fallback, 4단계 코칭 생성 실패 시에도 정량 지표·SVG 차트 정상 렌더링 |
+| **캐싱 정책** | 완료된 과거 주차에 한해 `weekly_report_snapshots` DB 캐싱 (재조회 시 LLM 호출 0회, 불완전 결과 영구 캐싱 금지 가드) |
+| **기술 스택** | NestJS · Drizzle ORM · PostgreSQL(Neon) · Vercel AI SDK (`@ai-sdk/google`) · Gemini 3.5 Flash Lite / 3.1 Flash Lite · React SVG |
+
+:::tip 설계 의사결정과 실배포 트러블슈팅
+왜 이런 구조를 선택했는지, 불완전 결과 캐싱 차단과 프로덕션 DB 무손실 마이그레이션 등 상세한 트레이드오프는 [설계 의사결정 및 장애 대응](./engineering-decisions.mdx)에 정리했습니다.
+:::
+
+## 실제 동작 화면
+
+완료된 주차를 선택하면 DB 스냅샷을 즉시 불러오고, 백엔드가 계산한 정량 KPI·카테고리/태스크 집중 분포·인라인 SVG 분포 차트와 LLM 코칭 브리핑을 함께 렌더링합니다. (이미지를 클릭하면 크게 볼 수 있습니다.)
+
+![주간 AI 리포트 상단 — 캐시 배지, KPI 카드, 카테고리 및 태스크별 집중 분포](../img/ai_report/01-overview-and-kpis.png)
+
+![무중단 집중 구간(Focus Run) 인라인 SVG 분포 차트 — Beeswarm, Box Plot, 5수 요약 및 10분 구간 분포](../img/ai_report/04-focus-run-svg-chart.png)
+
+## 전체 데이터 파이프라인
+
+`GET /ai-report/weekly` 요청이 들어오면 아래 4단계를 거쳐 주간 리포트를 조립합니다. 프론트엔드에서 주차를 바꿀 때는 `GET /ai-report/weekly/snapshot`을 먼저 호출해 DB 스냅샷 존재 여부만 가볍게 확인(LLM 호출 0회)하고, 스냅샷이 없을 때만 사용자가 명시적으로 생성을 요청합니다.
+
+<DiagramPopout>
+
+```mermaid
+flowchart TD
+    req["클라이언트 요청<br/>(WeekSelector 주차 선택)"] --> snapCheck["GET /ai-report/weekly/snapshot<br/>(DB 스냅샷 조회 · LLM 호출 0회)"]
+    snapCheck -->|"스냅샷 존재"| cachedResp["캐시된 리포트 즉시 렌더링<br/>(+ 저장 시각 배지)"]
+    snapCheck -->|"스냅샷 없음"| genBtn["사용자 '리포트 생성' 클릭<br/>GET /ai-report/weekly"]
+
+    genBtn --> weekGuard{"완료된 과거 주차인가?<br/>(endTimestamp <= now)"}
+    weekGuard -->|"진행 중인 이번 주"| err400["400 BadRequestException"]
+    weekGuard -->|"완료된 주차"| s1
+
+    subgraph pipeline ["4단계 하이브리드 파이프라인"]
+        s1["Stage 1: session-analysis<br/>• DB 세션·세그먼트 조회<br/>• 집중 구간 분포·완료율·효율 계산<br/>• 카테고리·태스크별 집중 분포 집계<br/>(100% 결정론적 코드 · LLM 미사용)"]
+        s2["Stage 2: reason-categorization<br/>• 자유 텍스트 일시정지/조기종료 사유<br/>• LLM으로 의미별 카테고리 정규화<br/>• 실패 시 원문 유지(fallback_raw)"]
+        s3["Stage 3: report-formatting<br/>• 정량 지표 + 정규화된 사유 + 차트 데이터<br/>• 단일 WeeklyReportPayload 계약으로 조립"]
+        s4["Stage 4: report-generation<br/>• 구조화 JSON 리포트 생성<br/>• Primary(gemini-3.5-flash-lite)<br/>  → Fallback(gemini-3.1-flash-lite)<br/>• 모두 실패 시 failed_llm 반환"]
+        s1 --> s2 --> s3 --> s4
+    end
+
+    s4 --> guard{"3-Way Cacheability Guard<br/>hasData && !hasAnyReasonFallback<br/>&& status === 'generated'"}
+    guard -->|"모두 충족"| saveDb["weekly_report_snapshots 저장<br/>(refresh 시 onConflictDoUpdate)"]
+    guard -->|"하나라도 미충족"| skipSave["DB 저장 생략<br/>(정량 지표·차트는 그대로 응답)"]
+    saveDb --> finalResp["최종 리포트 응답"]
+    skipSave --> finalResp
+```
+
+</DiagramPopout>
+
+## 단계별 역할과 입출력 경계
+
+### Stage 1. 결정론적 세션 통계 엔진 (`session-analysis`)
+
+DB의 `timer_sessions`, `session_pauses`, `session_segments`를 읽어 주간 집중 데이터를 순수 TypeScript 함수로 집계합니다. LLM을 전혀 호출하지 않으므로 같은 입력에 대해 항상 동일한 수치를 보장합니다.
+
+- **핵심 요약 지표 (`focusEfficiency` · `pause` · `completion`)**: 총 집중 시간, 총 세션 수, 집중 효율, 계획 완주율(순수 조기 종료율), 일시정지 횟수·시간을 전체·시간대별·요일별로 집계
+- **무중단 집중 구간 분포 (`focusRun`)**: 일시정지 없이 연속으로 집중한 구간(Focus Run)의 5수 요약(Min·Q1·중앙값·Q3·Max), 평균, IQR, 10분 구간 분포(`distributionBins`), 분위수 기반 다음 주 권장 집중시간 산출
+- **카테고리·태스크 집중 분포 (`workBreakdown`)**: `session_segments`에 보존된 `categoryName`, `taskContent` 스냅샷을 기준으로 카테고리별 집중 시간·효율·일시정지 횟수와 상위 15개 태스크별 집중 분포 산출
+
+### Stage 2. 비정형 중단 사유 정규화 (`reason-categorization`)
+
+사용자가 타이머를 일시정지하거나 조기 종료할 때 자유롭게 입력한 텍스트 사유(예: "자료 찾다가 딴짓", "화장실", "집중 안 됨")를 LLM을 통해 공통 의미 카테고리로 정규화합니다.
+
+- 원문 텍스트를 그대로 집계하면 표현이 조금만 달라도 별개 항목으로 흩어지는 문제를 해결합니다.
+- LLM 호출이 실패하거나 스키마 검증에 실패하면 요청 전체를 실패시키지 않고, 원문 사유를 그대로 유지하는 `fallback_raw` 모드로 안전하게 전환하며 `hasAnyReasonFallback: true` 플래그를 남깁니다.
+
+### Stage 3. 리포트 Payload 포맷팅 (`report-formatting`)
+
+Stage 1의 정량 지표와 Stage 2의 정규화된 사유를 단일 계약(`WeeklyReportPayload`)으로 조립합니다. 프론트엔드 차트와 Stage 4 LLM 프롬프트가 **같은 정량 데이터 계약**을 참조하도록 통일해 화면 수치와 코칭 문장 간의 불일치를 없앴습니다.
+
+### Stage 4. 구조화 코칭 생성 및 스냅샷 캐싱 (`report-generation` · `report-snapshot`)
+
+- **구조화 출력**: Vercel AI SDK의 구조화 출력과 Zod 스키마를 사용해 요약, 핵심 인사이트, 중단 원인 분석, 다음 주 권장 집중 시간·전략을 정해진 JSON 형태로 생성합니다.
+- **모델 Fallback 체인**: 기본 모델(`gemini-3.5-flash-lite`)이 일시 과부하 등으로 실패하면 즉시 보조 모델(`gemini-3.1-flash-lite`)로 재시도하고, 모든 후보 모델의 실패 원인을 조합해 진단 로그를 남깁니다.
+- **조건부 스냅샷 저장**: `weekly_report_snapshots` 테이블에 `(userId, weekStart)` 복합 키(`weekly:${startDate}:${endDate}:${promptVersion}`)로 저장합니다. 프롬프트 버전(`v5.1.0`)이 올라가면 이전 버전 스냅샷과 자연스럽게 구분됩니다.
+
+## 프론트엔드 시각화 및 UX
+
+프론트엔드(`WeeklyAiReportViewer.tsx`)는 백엔드가 내려주는 `WeeklyReportPayload`와 `report` 객체를 받아 아래 요소를 렌더링합니다.
+
+- **인라인 시각화 2종**: 외부 차트 라이브러리 의존 없이 **무중단 집중 구간(Focus Run) 분포 차트**(Beeswarm + Box Plot + 5수 요약 + 10분 구간 막대)를 반응형 SVG로 직접 렌더링하고, **방해 요인 카테고리 분포**(일시정지·계획 미달 조기종료, 클릭 시 원문 사유 드릴다운)를 리포트 본문 안에 인라인으로 삽입합니다.
+- **카테고리·태스크 2컬럼 집중 분포 패널**: 주간 총 집중 시간 중 어떤 카테고리와 구체적인 할 일(Todoist Task)에 시간이 집중되었고, 어디에서 일시정지가 잦았는지 효율과 함께 표시합니다.
+- **캐시 상태 및 수동 재생성**: 저장된 스냅샷을 불러온 경우 `<time>` 기반 저장 시각 배지를 표시하며, 사용자가 원할 때 "다시 생성"(`refresh=true`)으로 최신 프롬프트·모델 기준의 리포트를 다시 요청할 수 있습니다.
+- **Graceful Degradation 배너**: 4단계 LLM 생성이 실패(`failed_llm`)해도 빈 화면이나 에러 페이지를 띄우지 않고, 상단 안내 배너와 함께 정량 지표·SVG 차트·카테고리 분포를 먼저 보여줍니다.
+- **개발 전용 진단 패널 게이팅**: 원본 JSON 복사·다운로드 및 파이프라인 진단 `<details>` 패널은 `import.meta.env.DEV` 환경에서만 노출해 프로덕션 UI에서 내부 메타데이터가 드러나지 않도록 분리했습니다.
+
+<Collapse title={"실제 생성된 주간 리포트 나머지 섹션 보기 (브리핑 · 방해 요인 분류 · 다음 주 실행 전략)"}>
+
+#### 1. 주간 브리핑 요약 및 시간대·요일·작업 비중 진단
+![주간 브리핑 요약표 및 시간대·요일·작업 비중 진단](../img/ai_report/02-weekly-briefing.png)
+
+#### 2. LLM 정규화 방해 요인 카테고리 분포 및 원문 사유 드릴다운
+![방해 요인 카테고리 분포 — 일시정지 요인 및 계획 미달 조기종료 요인](../img/ai_report/03-distraction-breakdown.png)
+
+카테고리 항목을 클릭하면 Stage 2 LLM이 하나로 묶은 실제 비정형 원문 사유(한·영 혼용 자유 텍스트)와 건별 소요 시간을 바로 확인할 수 있습니다.
+
+![방해 요인 카테고리 클릭 시 원문 사유 세부 내역 펼침](../img/ai_report/03b-distraction-detail.png)
+
+#### 3. 권장 집중시간 전략 및 다음 주 행동 실험 플레이북
+![권장 집중시간 전략 레벨 및 다음 주 검증할 구체적 행동 실험](../img/ai_report/05-next-week-playbook.png)
+
+</Collapse>
+
+## 모듈 구조와 향후 확장성
+
+백엔드 `nest-server/src/ai-report/`는 호출 계층과 책임에 따라 모듈을 분리했습니다.
+
+<Collapse title={"nest-server/src/ai-report 디렉토리 구조 및 주요 소스 링크"}>
+
+```text
+nest-server/src/ai-report/
+├── ai-report.controller.ts       # GET /ai-report/weekly, GET /ai-report/weekly/snapshot
+├── ai-report.service.ts          # 완료 주차 가드 · 4단계 오케스트레이션 · 스냅샷 캐싱 조합
+├── session-analysis/             # Stage 1: 순수 통계 엔진 (카테고리·태스크·구간·완료율)
+├── reason-categorization/        # Stage 2: 중단 사유 LLM 정규화 + fallback_raw
+├── report-formatting/            # Stage 3: WeeklyReportPayload 단일 계약 조립
+├── report-generation/            # Stage 4: 프롬프트 · Zod 구조화 출력 · 모델 Fallback
+└── report-snapshot/              # 3-Way 캐시 가드 정책(snapshot-policy) · DB 저장소
+```
+
+- [ai-report.service.ts](https://github.com/Yonghwan-Song/pomodoro/blob/main/nest-server/src/ai-report/ai-report.service.ts)
+- [snapshot-policy.ts](https://github.com/Yonghwan-Song/pomodoro/blob/main/nest-server/src/ai-report/report-snapshot/snapshot-policy.ts)
+- [generate-weekly-report.ts](https://github.com/Yonghwan-Song/pomodoro/blob/main/nest-server/src/ai-report/report-generation/generate-weekly-report.ts)
+- [work-breakdown-analysis.ts](https://github.com/Yonghwan-Song/pomodoro/blob/main/nest-server/src/ai-report/session-analysis/analyzers/work-breakdown-analysis.ts)
+- [WeeklyAiReportViewer.tsx](https://github.com/Yonghwan-Song/pomodoro/blob/main/client/src/Pages/Statistics/AiReport/WeeklyAiReportViewer.tsx)
+
+</Collapse>
+
+특히 **Stage 1(`session-analysis/`)을 LLM과 무관한 순수 분석 계층으로 분리**해 두었기 때문에, 다음 단계로 기획 중인 **Tool Calling + SSE 스트리밍 기반 AI 코치 챗**에서 별도 SQL이나 계산 로직을 중복 작성하지 않고 기존 분석 함수들을 그대로 Tool로 감싸 재사용할 수 있습니다.

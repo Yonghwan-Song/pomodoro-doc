@@ -1,0 +1,114 @@
+---
+id: ai-report-decisions
+slug: /ai-report/engineering-decisions
+sidebar_label: "설계 의사결정 및 장애 대응"
+sidebar_position: 2
+hide_table_of_contents: false
+---
+
+import DiagramPopout from "../../src/components/DiagramPopout";
+
+# 설계 의사결정 및 장애 대응
+
+주간 AI 리포트를 프로덕션에 배포하고 운영하면서 내린 핵심 설계 의사결정(ADR)과 실제 배포 과정에서 겪은 트러블슈팅을 정리합니다.
+
+---
+
+## 결정 1. 숫자 계산은 코드로, 해석·분류만 LLM으로 분리
+
+### 문제 상황
+초기 프로토타입 단계에서는 주간 세션 원본 데이터를 LLM에 통째로 전달하는 방식도 검토했습니다. 그러나 원본 타임라인을 그대로 넘기면 세 가지 문제가 발생합니다.
+
+1. **수치 환각(Hallucination)**: 세션 수·총 집중 시간·완료율·카테고리별 비중 같은 단순 합산에서도 LLM이 종종 틀린 숫자를 생성합니다.
+2. **토큰 비용 증가**: `session_segments`는 주당 수백 행에 달해 불필요한 입력 토큰이 누적됩니다.
+3. **테스트 불가능성**: 통계 로직이 프롬프트 안에 섞이면 회귀 테스트로 정확성을 검증할 수 없습니다.
+
+### 선택한 방식
+- **Stage 1(`session-analysis`)**: 모든 정량 계산(시간대·요일별 집중 효율, 계획 완주율, 무중단 집중 구간 5수 요약·분포, 카테고리·태스크별 효율과 일시정지 횟수)을 순수 TypeScript 함수로 구현하고 **14개 테스트 스위트 / 86개 단위 테스트**로 검증했습니다.
+- **Stage 2 · Stage 4**: LLM은 규칙으로 처리하기 어려운 **비정형 중단 사유 텍스트 분류**와 **정량 지표 기반의 코칭 문장 생성**에만 제한적으로 사용합니다.
+
+---
+
+## 결정 2. 불완전 결과 영구 캐싱 금지 (3-Way Cacheability Guard)
+
+### 문제 상황
+LLM 호출 비용과 응답 지연 시간을 줄이려면 생성된 주간 리포트를 DB(`weekly_report_snapshots`)에 캐싱해야 합니다. 하지만 Stage 2(사유 분류)나 Stage 4(코칭 생성)에서 일시적인 과부하나 타임아웃이 발생해 **불완전한 결과(Fallback)**가 반환되었을 때 이를 그대로 DB에 저장하면, 사용자는 이후 해당 주차를 열 때마다 영구적으로 깨진 리포트를 보게 됩니다.
+
+### 선택한 방식
+`snapshot-policy.ts`의 `isWeeklyReportCacheable()`에서 아래 3가지 조건을 모두 만족할 때만 DB 저장을 허용합니다.
+
+1. `payload.hasData === true` (해당 주차에 분석할 학습 기록이 존재함)
+2. `payload.hasAnyReasonFallback === false` (Stage 2 사유 분류가 원문 Fallback 없이 정상 완료됨)
+3. `report.status === 'generated'` (Stage 4 코칭 문장이 정상 생성됨)
+
+<DiagramPopout>
+
+```mermaid
+flowchart LR
+    gen["리포트 생성 결과"] --> c1{"hasData === true?"}
+    c1 -->|"false (skipped_no_data)"| noSave["DB 저장 금지"]
+    c1 -->|"true"| c2{"!hasAnyReasonFallback?"}
+    c2 -->|"false (fallback_raw)"| noSave
+    c2 -->|"true"| c3{"report.status === 'generated'?"}
+    c3 -->|"false (failed_llm)"| noSave
+    c3 -->|"true"| save["weekly_report_snapshots<br/>저장 / 갱신"]
+
+    noSave --> ui["FE에 정량 지표·차트 우선 렌더링<br/>(+ '다시 생성' 안내 배너)"]
+```
+
+</DiagramPopout>
+
+이 가드와 함께 "다시 생성"(`refresh=true`) 요청이 실패할 경우에도 기존에 저장되어 있던 정상 스냅샷을 덮어쓰지 않고 보존하도록 설계했습니다. 덕분에 사용자는 **장애 시에도 빈 화면 대신 정량 차트를 확인**할 수 있고, 캐시 테이블은 항상 완전한 결과만 유지합니다.
+
+---
+
+## 결정 3. 진행 중인 주차 차단으로 캐시 무효화 단순화
+
+### 문제 상황
+진행 중인 이번 주(Current Week)까지 AI 리포트 분석과 캐싱을 허용하면, 사용자가 새 세션을 마칠 때마다 기존 스냅샷이 오래된(Stale) 데이터가 됩니다. 이를 감지하려면 매 요청마다 원본 세션의 해시(`sourceHash`)를 다시 계산해 캐시와 비교하고 무효화하는 복잡한 로직이 필요합니다.
+
+### 선택한 방식
+도메인 관점에서 "주간 리포트"는 한 주가 끝난 뒤 지난주 패턴을 회고하는 기능입니다. 이를 정책으로 명확히 고정했습니다.
+
+- **프론트엔드**: `WeekSelector`의 선택 가능한 최대 주차를 직전 완료 주차(`latestCompletedWeek`)로 제한합니다.
+- **백엔드**: `AiReportService`에서 `endTimestamp > Date.now()`인 요청을 `400 BadRequestException`으로 차단합니다.
+- **수동 갱신 경로**: 예외적으로 프롬프트 개선이나 사용자 요청으로 다시 생성하고 싶을 때는 `refresh=true`로 기존 행을 `onConflictDoUpdate` 갱신합니다.
+
+도메인 제약을 명확히 한 덕분에 `sourceHash` 기반 캐시 무효화 복잡도를 제거하면서도 데이터 일관성을 유지할 수 있었습니다.
+
+---
+
+## 결정 4. 모델 Deprecation 및 일시 과부하 대응
+
+### 문제 상황
+운영 중 기본 모델이 일시 과부하를 일으켜 Fallback 모델로 전환되었을 때, 기존 Fallback 대상(`gemini-2.5-flash`)이 신규 사용자 대상으로 지원 종료(Deprecation)되며 에러를 반환하는 문제가 발생했습니다. 더 큰 문제는 Fallback 에러가 Primary 모델의 원래 에러를 덮어써서, 로그만 보고는 Primary가 왜 실패했는지 추적하기 어려웠다는 점입니다.
+
+### 선택한 방식
+- 기본 모델을 `gemini-3.5-flash-lite`, 보조 Fallback 모델을 `gemini-3.1-flash-lite`로 최신화했습니다.
+- `generate-weekly-report.ts`에서 단일 `lastError` 변수로 덮어쓰던 로직을 **모든 후보 모델의 실패 원인을 배열로 수집해 집계(`[modelA] ... | [modelB] ...`)**하도록 개선해, 장애 발생 시 Primary와 Fallback 각각의 원인을 한 번에 진단할 수 있게 했습니다.
+
+---
+
+## 실배포 트러블슈팅: 프로덕션 DB 분리로 인한 스냅샷 테이블 누락
+
+### 장애 현상
+`feature/ai-report`를 `main`과 `release` 브랜치에 병합해 Render 프로덕션 환경에 배포한 직후, 주간 AI 리포트 조회 시 아래 에러가 발생했습니다.
+
+```text
+ERROR [ExceptionsHandler] Failed query:
+select "metrics", "report", "prompt_version", "model", "created_at"
+from "weekly_report_snapshots"
+where ("user_id" = $1 and "week_start" = $2) limit $3
+```
+
+### 원인 분석
+로컬 개발 환경과 프로덕션 환경의 Neon PostgreSQL 구성을 확인한 결과, 같은 Neon 프로젝트(`production` 브랜치) 안에 **기본 데이터베이스(`neondb`)와 실제 Render 프로덕션이 연결된 데이터베이스(`release`)가 분리**되어 있었습니다. 마이그레이션이 기본 DB(`neondb`)에만 적용되어 `release` DB에는 `weekly_report_snapshots` 테이블이 생성되지 않은 상태였습니다.
+
+### 해결 과정 (무손실 반영)
+실제 서비스 데이터가 누적되어 있는 상태였기 때문에 스키마 강제 푸시나 재생성 대신 안전한 브랜치 검증 절차를 거쳤습니다.
+
+1. 대상 DB(`database_name: "release"`)를 명시해 임시 마이그레이션 브랜치에서 `CREATE TABLE IF NOT EXISTS "weekly_report_snapshots" (...)` DDL을 선행 검증했습니다.
+2. 기존 운영 데이터 무결성을 확인한 뒤 프로덕션 `release` DB에 적용했습니다 (`users` 3건, `timer_sessions` 2,636건, `session_segments` 4,483건 손실 없음).
+3. 배포 환경에서 스냅샷 조회·생성·재조회 흐름이 정상 동작함을 최종 확인했습니다.
+
+이 경험을 통해 멀티 환경(개발/스테이징/프로덕션) 배포 시 호스트뿐 아니라 **연결 문자열의 대상 `database_name`까지 체크리스트로 검증**하는 원칙을 정립했습니다.

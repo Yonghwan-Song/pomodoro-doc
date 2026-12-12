@@ -35,6 +35,31 @@ import DiagramPopout from "../src/components/DiagramPopout"
 
 <div className="card margin-bottom--md">
   <div className="card__header">
+    <h3>수치 환각과 장애를 차단한 주간 AI 리포트 파이프라인</h3>
+  </div>
+  <div className="card__body">
+    <p>
+      주간 학습 세션과 밀리초 단위 타임라인을 분석해 AI 코칭 리포트를 제공하면서, 원본 로그를
+      LLM에 통째로 넘길 때 생기는 수치 환각과 일시 장애 문제를 구조적으로 분리했습니다.
+      집중 구간 분포·완료율·카테고리/태스크 효율은 백엔드 순수 통계 엔진(단위 테스트 86건)으로
+      결정론적 계산을 수행하고, LLM은 비정형 중단 사유 분류와 최종 코칭 서술에만 제한적으로
+      사용했습니다. 또한 3-Way 캐시 가드로 불완전 결과의 영구 캐싱을 막아, LLM 과부하 시에도
+      정량 지표와 SVG 차트가 정상 표시되도록(Graceful Degradation) 구현했습니다.
+    </p>
+  </div>
+  <div className="card__footer">
+    <a href="/ai-report">
+      아키텍처 보기 →
+    </a>
+    {' · '}
+    <a href="/ai-report/engineering-decisions">
+      설계 의사결정 및 장애 대응 →
+    </a>
+  </div>
+</div>
+
+<div className="card margin-bottom--md">
+  <div className="card__header">
     <h3>Socket.IO로 시그널링 채널 설계하기</h3>
   </div>
   <div className="card__body">
@@ -148,6 +173,7 @@ import DiagramPopout from "../src/components/DiagramPopout"
 - [목표설정 및 달성에 관한 통계](https://pomodoro-doc.vercel.app/features#goal)
 - [인터넷 연결이 불안정한 경우에도 주요 기능을 사용할 수 있도록 하기](https://pomodoro-doc.vercel.app/features#network-disconnection-handling)
 - [Todoist Integration Option 제공](https://pomodoro-doc.vercel.app/features#todoist-integration)
+- [주간 학습 데이터 기반 AI 리포트 및 SVG 집중 분포 시각화](/ai-report)
 - [화면 공유 스터디룸](https://pomodoro-doc.vercel.app/features#group-study)
 
 ## 기술 스택

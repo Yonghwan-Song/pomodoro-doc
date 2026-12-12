@@ -38,6 +38,7 @@ PostgreSQL과 Drizzle ORM을 사용합니다. 아래 테이블과 관계는 `nes
 | `session_segments` | 작업·카테고리 변경과 focus/pause 경계로 나눈 ms 단위 타임라인 |
 | `pomodoros` | 카테고리와 Task별로 나누어 저장한 집중 시간 |
 | `todoist_tasks` | Todoist Task 정보, 상위 Task와의 관계, 누적 집중 시간 |
+| `weekly_report_snapshots` | 완료된 주차별 AI 리포트 정량 지표·코칭 문장 스냅샷 캐시 (`(userId, weekStart)` 복합 키) |
 | `rooms` | 스터디 방 이름, 최대 참여 인원 등의 설정 |
 {/* TODO: 사용자 정보를 제외한 column들 분리 */}
 
