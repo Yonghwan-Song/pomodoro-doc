@@ -52,9 +52,10 @@ module.exports = function portfolioPdf(context, options) {
         const remoteImages = new Map();
         page.on('response', response => {
           if (response.request().resourceType() !== 'image' || !response.ok() || new URL(response.url()).origin === origin) return;
-          const image = response.buffer().then(buffer => `data:${response.headers()['content-type'] || 'image/png'};base64,${buffer.toString('base64')}`);
+          const image = response.buffer()
+            .then(buffer => `data:${response.headers()['content-type'] || 'image/png'};base64,${buffer.toString('base64')}`)
+            .catch(() => null);
           // Attach a handler immediately; a failed read is reported below.
-          image.catch(() => {});
           for (const request of [...response.request().redirectChain(), response.request()]) remoteImages.set(request.url(), image);
         });
         await page.setRequestInterception(true);
@@ -85,7 +86,10 @@ module.exports = function portfolioPdf(context, options) {
               await Promise.all([...document.querySelectorAll('article img')].map(async img => { try { await img.decode(); } catch { throw new Error(`PDF image failed: ${img.src}`); } }));
               await document.fonts.ready;
             });
-            const embeddedImages = Object.fromEntries(await Promise.all([...remoteImages].map(async ([url, image]) => [url, await image])));
+            const embeddedImages = Object.fromEntries(
+              (await Promise.all([...remoteImages].map(async ([url, image]) => [url, await image])))
+                .filter(([, dataUri]) => Boolean(dataUri)),
+            );
             const html = await page.evaluate(({id, permalink, siteUrl, embeddedImages}) => {
               const article = document.querySelector('article');
               if (!article) throw new Error('Missing documentation article');

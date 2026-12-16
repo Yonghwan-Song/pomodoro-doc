@@ -20,7 +20,7 @@ import Collapse from "../../src/components/Collapse";
 | 항목 | 설계 및 구현 내용 |
 | --- | --- |
 | **아키텍처** | 4단계 하이브리드 파이프라인 (`session-analysis` → `reason-categorization` → `report-formatting` → `report-generation`) |
-| **수치 신뢰성** | 집중 구간 분포·완료율·카테고리·태스크 효율은 백엔드 순수 함수로 결정론적 계산 (단위 테스트 **14 suites / 86 tests** 통과) |
+| **수치 신뢰성** | 집중 구간 분포·완료율·카테고리·태스크 효율은 백엔드 순수 TypeScript 함수로 결정론적 계산 |
 | **장애 내성** | 2단계 사유 분류 실패 시 원문 Fallback, 4단계 코칭 생성 실패 시에도 정량 지표·SVG 차트 정상 렌더링 |
 | **캐싱 정책** | 완료된 과거 주차에 한해 `weekly_report_snapshots` DB 캐싱 (재조회 시 LLM 호출 0회, 불완전 결과 영구 캐싱 금지 가드) |
 | **기술 스택** | NestJS · Drizzle ORM · PostgreSQL(Neon) · Vercel AI SDK (`@ai-sdk/google`) · Gemini 3.5 Flash Lite / 3.1 Flash Lite · React SVG |
@@ -57,11 +57,11 @@ flowchart TD
         s1["Stage 1: session-analysis<br/>• DB 세션·세그먼트 조회<br/>• 집중 구간 분포·완료율·효율 계산<br/>• 카테고리·태스크별 집중 분포 집계<br/>(100% 결정론적 코드 · LLM 미사용)"]
         s2["Stage 2: reason-categorization<br/>• 자유 텍스트 일시정지/조기종료 사유<br/>• LLM으로 의미별 카테고리 정규화<br/>• 실패 시 원문 유지(fallback_raw)"]
         s3["Stage 3: report-formatting<br/>• 정량 지표 + 정규화된 사유 + 차트 데이터<br/>• 단일 WeeklyReportPayload 계약으로 조립"]
-        s4["Stage 4: report-generation<br/>• 구조화 JSON 리포트 생성<br/>• Primary(gemini-3.5-flash-lite)<br/>  → Fallback(gemini-3.1-flash-lite)<br/>• 모두 실패 시 failed_llm 반환"]
+        s4["Stage 4: report-generation<br/>• 마크다운 코칭 리포트 생성<br/>• Primary(gemini-3.5-flash-lite)<br/>  → Fallback(gemini-3.1-flash-lite)<br/>• 모두 실패 시 failed_llm 반환"]
         s1 --> s2 --> s3 --> s4
     end
 
-    s4 --> guard{"3-Way Cacheability Guard<br/>hasData && !hasAnyReasonFallback<br/>&& status === 'generated'"}
+    s4 --> guard{"캐시 저장 가드 (isWeeklyReportCacheable)<br/>hasData && !hasAnyReasonFallback<br/>&& status === 'generated'"}
     guard -->|"모두 충족"| saveDb["weekly_report_snapshots 저장<br/>(refresh 시 onConflictDoUpdate)"]
     guard -->|"하나라도 미충족"| skipSave["DB 저장 생략<br/>(정량 지표·차트는 그대로 응답)"]
     saveDb --> finalResp["최종 리포트 응답"]
@@ -74,7 +74,7 @@ flowchart TD
 
 ### Stage 1. 결정론적 세션 통계 엔진 (`session-analysis`)
 
-DB의 `timer_sessions`, `session_pauses`, `session_segments`를 읽어 주간 집중 데이터를 순수 TypeScript 함수로 집계합니다. LLM을 전혀 호출하지 않으므로 같은 입력에 대해 항상 동일한 수치를 보장합니다.
+DB의 `timer_sessions`, `session_pauses`, `session_segments`를 읽어 주간 집중 데이터를 순수 TypeScript 함수로 집계합니다. LLM을 전혀 호출하지 않으므로 같은 입력에 대해 항상 동일한 수치를 보장합니다. (기존 레거시 데이터를 `session_pauses`·`session_segments` 타임라인으로 이관한 과정은 [일시정지 분리](/database/session-pause-backfill) · [세션 구간 백필](/database/session-segments-backfill) 참고)
 
 - **핵심 요약 지표 (`focusEfficiency` · `pause` · `completion`)**: 총 집중 시간, 총 세션 수, 집중 효율, 계획 완주율(순수 조기 종료율), 일시정지 횟수·시간을 전체·시간대별·요일별로 집계
 - **무중단 집중 구간 분포 (`focusRun`)**: 일시정지 없이 연속으로 집중한 구간(Focus Run)의 5수 요약(Min·Q1·중앙값·Q3·Max), 평균, IQR, 10분 구간 분포(`distributionBins`), 분위수 기반 다음 주 권장 집중시간 산출
@@ -137,8 +137,8 @@ nest-server/src/ai-report/
 ├── session-analysis/             # Stage 1: 순수 통계 엔진 (카테고리·태스크·구간·완료율)
 ├── reason-categorization/        # Stage 2: 중단 사유 LLM 정규화 + fallback_raw
 ├── report-formatting/            # Stage 3: WeeklyReportPayload 단일 계약 조립
-├── report-generation/            # Stage 4: 프롬프트 · Zod 구조화 출력 · 모델 Fallback
-└── report-snapshot/              # 3-Way 캐시 가드 정책(snapshot-policy) · DB 저장소
+├── report-generation/            # Stage 4: 프롬프트 · 차트 삽입 · 모델 Fallback
+└── report-snapshot/              # 캐시 저장 가드 정책(snapshot-policy) · DB 저장소
 ```
 
 - [ai-report.service.ts](https://github.com/Yonghwan-Song/pomodoro/blob/main/nest-server/src/ai-report/ai-report.service.ts)

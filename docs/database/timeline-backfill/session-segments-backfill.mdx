@@ -2,13 +2,13 @@
 sidebar_label: 2. 세션 구간 역산 복원
 sidebar_position: 2
 slug: /database/session-segments-backfill
-description: pomodoros와 session_pauses로부터 session_segments를 역복원하는 원리
+description: pomodoros와 session_pauses로부터 session_segments를 백필한 방식
 ---
 
 import DiagramPopout from "../../../src/components/DiagramPopout";
 import Collapse from "../../../src/components/Collapse";
 
-# Pomodoro와 일시정지에서 세션 구간을 복원한 원리
+# Pomodoro와 일시정지에서 세션 구간을 백필한 방식
 
 > [!NOTE] FE 맥락 보존 및 향후 AI API 연계 (2단계)
 > 본 작업은 향후 AI API를 활용한 심층 분석에 대비하여, **프론트엔드(FE)에서 사용자가 실제로 수행했던 세션 내 작업 전환과 집중·휴식 맥락을 DB에 손실 없이 재현**하기 위해 진행되었습니다. 1단계에서 분리된 일시정지 타임라인을 기준으로, 과거 분 단위 집중 요약 기록(`pomodoros`)을 밀리초 단위 세그먼트(`session_segments`)로 역산 복원한 계산 로직을 다룹니다.
@@ -17,7 +17,7 @@ import Collapse from "../../../src/components/Collapse";
 
 이 백필 작업은 향후 AI API 연동 시 과거 세션 기록까지 연속적인 타임라인과 비정형 작업 맥락(Context)을 단절 없이 온전히 활용할 수 있도록 하기 위해 선제적으로 수행되었습니다.
 
-본 문서는 현재 백필 스크립트(`backfill-session-segments.ts`)의 `assignPomodoros`, `reconstructSessionSegments` 구현 로직 및 단위 테스트를 기준으로 타임라인 복원 계산 원리를 설명합니다. 초기 조사 문서에 기록되었던 후보 수와 예상 행 수는 사전 분석 당시의 수치이며, 2026-10-18에 `feature/ai-report` Neon DB에 실제로 반영된 최종 수치는 [데이터베이스 적재 결과](#loaded-rows)에 기술되어 있습니다.
+본 문서는 현재 백필 스크립트(`backfill-session-segments.ts`)의 `assignPomodoros`, `reconstructSessionSegments` 구현 로직 및 단위 테스트를 기준으로 타임라인 백필 계산 방식을 설명합니다. 초기 조사 문서에 기록되었던 후보 수와 예상 행 수는 사전 분석 당시의 수치이며, 2026-10-18에 `feature/ai-report` Neon DB에 실제로 반영된 최종 수치는 [데이터베이스 적재 결과](#loaded-rows)에 기술되어 있습니다.
 
 ## 새 기록 저장과 역복원의 차이 {#new-records-and-backfill}
 

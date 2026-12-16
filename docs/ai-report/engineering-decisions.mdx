@@ -21,18 +21,18 @@ import DiagramPopout from "../../src/components/DiagramPopout";
 
 1. **수치 환각(Hallucination)**: 세션 수·총 집중 시간·완료율·카테고리별 비중 같은 단순 합산에서도 LLM이 종종 틀린 숫자를 생성합니다.
 2. **토큰 비용 증가**: `session_segments`는 주당 수백 행에 달해 불필요한 입력 토큰이 누적됩니다.
-3. **테스트 불가능성**: 통계 로직이 프롬프트 안에 섞이면 회귀 테스트로 정확성을 검증할 수 없습니다.
+3. **재현성·디버깅 한계**: 통계 로직이 프롬프트 안에 섞이면 같은 입력에도 결과가 달라져 원인을 추적하거나 검증하기 어렵습니다.
 
 ### 선택한 방식
-- **Stage 1(`session-analysis`)**: 모든 정량 계산(시간대·요일별 집중 효율, 계획 완주율, 무중단 집중 구간 5수 요약·분포, 카테고리·태스크별 효율과 일시정지 횟수)을 순수 TypeScript 함수로 구현하고 **14개 테스트 스위트 / 86개 단위 테스트**로 검증했습니다.
+- **Stage 1(`session-analysis`)**: 모든 정량 계산(시간대·요일별 집중 효율, 계획 완주율, 무중단 집중 구간 5수 요약·분포, 카테고리·태스크별 효율과 일시정지 횟수)을 순수 TypeScript 함수로 구현해 같은 입력에 항상 동일한 수치가 나오도록 분리했습니다.
 - **Stage 2 · Stage 4**: LLM은 규칙으로 처리하기 어려운 **비정형 중단 사유 텍스트 분류**와 **정량 지표 기반의 코칭 문장 생성**에만 제한적으로 사용합니다.
 
 ---
 
-## 결정 2. 불완전 결과 영구 캐싱 금지 (3-Way Cacheability Guard)
+## 결정 2. 불완전 결과 영구 캐싱 금지 (Cacheability Guard)
 
 ### 문제 상황
-LLM 호출 비용과 응답 지연 시간을 줄이려면 생성된 주간 리포트를 DB(`weekly_report_snapshots`)에 캐싱해야 합니다. 하지만 Stage 2(사유 분류)나 Stage 4(코칭 생성)에서 일시적인 과부하나 타임아웃이 발생해 **불완전한 결과(Fallback)**가 반환되었을 때 이를 그대로 DB에 저장하면, 사용자는 이후 해당 주차를 열 때마다 영구적으로 깨진 리포트를 보게 됩니다.
+LLM 호출 비용과 응답 지연 시간을 줄이려면 생성된 주간 리포트를 DB(`weekly_report_snapshots`)에 캐싱해야 합니다. 하지만 Stage 2(사유 분류)나 Stage 4(코칭 생성)에서 일시적인 과부하나 타임아웃이 발생해 <strong>불완전한 결과(Fallback)</strong>가 반환되었을 때 이를 그대로 DB에 저장하면, 사용자는 이후 해당 주차를 열 때마다 영구적으로 깨진 리포트를 보게 됩니다.
 
 ### 선택한 방식
 `snapshot-policy.ts`의 `isWeeklyReportCacheable()`에서 아래 3가지 조건을 모두 만족할 때만 DB 저장을 허용합니다.
@@ -85,7 +85,7 @@ flowchart LR
 
 ### 선택한 방식
 - 기본 모델을 `gemini-3.5-flash-lite`, 보조 Fallback 모델을 `gemini-3.1-flash-lite`로 최신화했습니다.
-- `generate-weekly-report.ts`에서 단일 `lastError` 변수로 덮어쓰던 로직을 **모든 후보 모델의 실패 원인을 배열로 수집해 집계(`[modelA] ... | [modelB] ...`)**하도록 개선해, 장애 발생 시 Primary와 Fallback 각각의 원인을 한 번에 진단할 수 있게 했습니다.
+- `generate-weekly-report.ts`에서 단일 `lastError` 변수로 덮어쓰던 로직을 <strong>모든 후보 모델의 실패 원인을 배열로 수집해 집계(<code>[modelA] ... | [modelB] ...</code>)</strong>하도록 개선해, 장애 발생 시 Primary와 Fallback 각각의 원인을 한 번에 진단할 수 있게 했습니다.
 
 ---
 
