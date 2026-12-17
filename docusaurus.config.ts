@@ -29,6 +29,8 @@ const config: Config = {
     locales: ["en"],
   },
 
+  clientModules: ["./src/clientModules/hashScrollFix.ts"],
+
   plugins: [
     "docusaurus-plugin-zooming",
     [
